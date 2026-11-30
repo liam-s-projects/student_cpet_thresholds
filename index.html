@@ -977,18 +977,52 @@ function findHeader(sheet) {
 }
 
 /* ---- comments ---- */
+var NUM = '(\\d+(?:[.,]\\d+)?)', INC = '(?:grades?|gr|gradient|inclines?|incl?|inclination|elev(?:ation)?|slope)', PCT = '(?:%|percent)';
+var SEP = '(?:\\s*(?:[@\\/;&+x|]|at|and|with)\\s*|\\s*,\\s+|\\s+[-–]\\s+|\\s+)';
+var SPEED = new RegExp(NUM + '\\s*(k(?:ms?|ilomet(?:er|re)s?)?\\s*(?:\\/|per|p)?\\s*h(?:rs?|ours?)?|mph|mi(?:les?)?\\s*(?:\\/|per|p)\\s*h(?:rs?|ours?)?|m\\s*(?:\\/|per)\\s*s(?:ecs?|econds?)?|m\\s*(?:\\/|per)\\s*min(?:utes?)?)(?![a-z])', 'i');
+var LEAD = /^\s*(?:(?:stage|level|step|stg)\s*#?\d+\s*[:.)–-]?\s+|(?:(?:re-?)?start(?:ed)?|begin|cpet|gxt|test|exercise|warm\s*-?\s*up|walk(?:ing)?|jog(?:ging)?|run(?:ning)?|treadmill|tm|belt|load|now|to|at)(?![a-z])\s*|[@:=–-]\s*)/i;
+var PAIRS = [   /* speed and grade typed without a unit: "8@1%", "8 1%", "1% 8", "8 grade 1", "s8 g1" */
+  { re: new RegExp('^' + NUM + '(\\s*k(?:ms?)?)?' + SEP + NUM + '\\s*' + PCT + '\\s*' + INC + '?\\s*[.)]?$', 'i'), s: 1, g: 3, km: 2 },
+  { re: new RegExp('^' + NUM + '\\s*' + PCT + '\\s*' + INC + '?' + SEP + NUM + '\\s*[.)]?$', 'i'), s: 2, g: 1 },
+  { re: new RegExp('^' + NUM + '\\s*,?\\s*' + INC + '\\s*[:=]?\\s*' + NUM + '\\s*' + PCT + '?$', 'i'), s: 1, g: 2 },
+  { re: new RegExp('^(?:s|sp|spd|speed|v|vel)\\s*[:=]?\\s*' + NUM + '\\s*[,;\\/ ]\\s*(?:g|gr|i|inc|grade|incline)\\s*[:=]?\\s*' + NUM + '\\s*' + PCT + '?$', 'i'), s: 1, g: 2 }
+];
+var BARE_PAIR = new RegExp('^' + NUM + '(?:\\s*(?:[@\\/;&+x|]|at|and|with)\\s*|\\s*,\\s+|\\s+[-–]\\s+|\\s+)' + NUM + '\\s*$', 'i');
+var NOT_GRADE = /sp?o2|sao2|\bsat|\bo2|co2|vo2|\bhr\b|heart|bpm|\brpe\b|borg|\bmax|effort|peak|reserve|lact|\bbp\b|batter|\bfat\b|humid/i;
+/* a stated grade: a number with a % sign, or one after a word such as grade or incline */
+function gradeIn(s) {
+  var m = new RegExp('([-−]?)' + NUM + '\\s*' + PCT, 'i').exec(s);
+  if (m) return (m[1] && (m.index === 0 || /[\s@,;(\/&|]/.test(s.charAt(m.index - 1))) ? -1 : 1) * parseFloat(m[2].replace(',', '.'));
+  m = new RegExp('\\b' + INC + '\\b\\D{0,4}' + NUM, 'i').exec(s); return m ? parseFloat(m[1].replace(',', '.')) : null;
+}
 function parseIntensity(text) {
-  var s = String(text), m, o = null, num = function (x) { return parseFloat(x.replace(',', '.')); };
-  if ((m = /(\d+(?:[.,]\d+)?)\s*(?:w|watts?|wats?)(?![a-z])/i.exec(s))) o = { value: num(m[1]), unit: 'W' };
-  else if ((m = /(\d+(?:[.,]\d+)?)\s*(km\s*\/\s*h(?:r|our)?|kmh|kph|k\/h|mph|mi(?:les?)?\s*\/\s*h(?:r|our)?|m\s*\/\s*s(?:ec)?|m\s*\/\s*min)(?![a-z])/i.exec(s)))
-    o = { value: num(m[1]), unit: /^(mph|mi)/i.test(m[2]) ? 'mph' : /min/i.test(m[2]) ? 'm/min' : /^m\s*\/\s*s/i.test(m[2]) ? 'm/s' : 'km/h' };
-  else if ((m = /(\d{2,4})\s*[a-z]\s*w(?![a-z])/i.exec(s))) o = { value: num(m[1]), unit: 'W', check: 'unusual spelling' };
-  else if ((m = /^\s*(\d+(?:[.,]\d+)?)\s*[^\w%]*$/.exec(s))) o = { value: num(m[1]), unit: '' };
-  else if ((m = /\b(?:speed|velocity)\D{0,4}(\d+(?:[.,]\d+)?)/i.exec(s))) o = { value: num(m[1]), unit: '' };
-  else if ((m = /^\s*(?:re-?)?(?:start|begin|load|power)\b[^\d%]*(\d+(?:[.,]\d+)?)\s*[^\w%]*$/i.exec(s))) o = { value: num(m[1]), unit: '' };
-  var g = /(\d+(?:[.,]\d+)?)\s*(?:%|percent)/i.exec(s) || /\b(?:grade|incline|elevation|gradient)\D{0,4}(\d+(?:[.,]\d+)?)/i.exec(s);
-  if (g) { if (!o) o = { value: num(g[1]), unit: '%' }; else if (o.unit !== 'W') o.grade = num(g[1]); }
-  return o;
+  var s = String(text).replace(/(km|m|mi)\s*[·.*]?\s*(h|s|min)\s*(?:\^?\s*[-−–]\s*1(?!\d)|⁻¹)/gi, '$1/$2'), m, o = null, g, k, num = function (x) { return parseFloat(x.replace(',', '.')); };
+  if ((m = /(\d+(?:[.,]\d+)?)\s*(?:w|watts?|wats?)(?![a-z])/i.exec(s))) return { value: num(m[1]), unit: 'W' };
+  if ((m = SPEED.exec(s))) {
+    o = { value: num(m[1]), unit: /^(mph|mi)/i.test(m[2]) ? 'mph' : /^m\s*(?:\/|per)\s*min/i.test(m[2]) ? 'm/min' : /^m\s*(?:\/|per)\s*s/i.test(m[2]) ? 'm/s' : 'km/h' };
+    g = gradeIn(s);
+    /* "6 mph, 2": a bare number straight after the speed is the grade */
+    if (g === null && (k = /^\s*(?:(?:[,;:@&+x\/|]|at|and|with|[-–]\s)\s*)?(\d+(?:[.,]\d+)?)\s*[.)]?\s*$/i.exec(s.slice(m.index + m[0].length))) && num(k[1]) <= 40) g = num(k[1]);
+    if (g !== null) o.grade = g;
+    return o;
+  }
+  if ((m = /(\d{2,4})\s*[a-z]\s*w(?![a-z])/i.exec(s))) return { value: num(m[1]), unit: 'W', check: 'unusual spelling' };
+  if ((m = /^\s*(\d+(?:[.,]\d+)?)\s*[^\w%]*$/.exec(s))) return { value: num(m[1]), unit: '' };
+  var t = s, u; while ((u = t.replace(LEAD, '')) !== t) t = u; t = t.trim();
+  for (k = 0; k < PAIRS.length; k++) if ((m = PAIRS[k].re.exec(t)) && num(m[PAIRS[k].s]) > 0 && num(m[PAIRS[k].s]) <= 40 && num(m[PAIRS[k].g]) <= 40) return { value: num(m[PAIRS[k].s]), unit: PAIRS[k].km && m[PAIRS[k].km] ? 'km/h' : '', grade: num(m[PAIRS[k].g]) };
+  if ((m = /\b(?:speed|velocity)\D{0,4}(\d+(?:[.,]\d+)?)/i.exec(s))) { o = { value: num(m[1]), unit: '' }; g = gradeIn(s); if (g !== null) o.grade = g; return o; }
+  if ((m = /^\s*(?:re-?)?(?:start|begin|load|power)\b[^\d%]*(\d+(?:[.,]\d+)?)\s*[^\w%]*$/i.exec(s))) return { value: num(m[1]), unit: '' };
+  g = gradeIn(s); if (g !== null && Math.abs(g) <= 40 && !NOT_GRADE.test(s)) return { value: g, unit: '%' };
+  /* "8/1" could be a speed and a grade, or a blood pressure, a rating or a date: decided once all the comments are known */
+  if ((m = BARE_PAIR.exec(t))) return { pair: { value: num(m[1]), grade: num(m[2]) } };
+  return null;
+}
+function pairsAreStages(list) {
+  var p = list.filter(function (o) { return o.maybe && o.kind !== 'end' && o.maybe.value >= 0.5 && o.maybe.value <= 30 && o.maybe.grade <= 30; }).sort(function (a, b) { return a.t - b.t; }), up = 0;
+  if (p.length < 2 || list.some(function (o) { return o.kind === 'stage' && o.unit === 'W'; })) return [];
+  if ([10, 20].some(function (n) { return p.every(function (o) { return o.maybe.grade === n && o.maybe.value <= n; }); })) return [];
+  for (var k = 1; k < p.length; k++) { var a = p[k - 1].maybe, b = p[k].maybe; if (b.value >= a.value && b.grade >= a.grade && (b.value > a.value || b.grade > a.grade)) up++; }
+  return up >= 0.7 * (p.length - 1) ? p : [];
 }
 var RE_REST = /\b(rest|resting|baseline|quiet|sitting|seated)\b/i;
 var RE_END = /\b(end|ended|stop|stopped|finish|finished|cool\s*-?\s*down|cooldown|recover|recovery|terminate|terminated|test over|done|exhausted|exhaustion|volitional)\b/i;
@@ -996,6 +1030,7 @@ var RE_START = /^\W*(re-?)?(start|begin|go|exercise)/i;
 function classify(text) {
   var i = parseIntensity(text), e = { text: String(text).trim(), kind: 'note', value: null, unit: '', grade: null, check: '' };
   if (/\bkgs?\b|\blbs?\b|weight|height/i.test(e.text) && !(i && i.unit === 'W')) i = null;
+  if (i && i.pair) { e.maybe = i.pair; i = null; }
   if (i) { e.value = i.value; e.unit = i.unit; e.grade = i.grade === undefined ? null : i.grade; e.check = i.check || ''; }
   if (RE_END.test(e.text)) e.kind = 'end';
   else if (RE_REST.test(e.text) && !(i && i.unit)) { e.kind = 'rest'; e.value = null; }
@@ -1064,6 +1099,7 @@ function findEvents(wb, an) {
     var o = x.e; o.t = t; o.where = x.where; o.own = !!x.raw; o.k = x.k; return o;
   }).filter(function (o) { return isFinite(o.t) && o.t >= -0.01 && o.t <= dataMax + 30; });
   list.sort(function (p, q) { return p.t - q.t; });
+  pairsAreStages(list).forEach(function (o) { o.kind = 'stage'; o.value = o.maybe.value; o.grade = o.maybe.grade; });
   /* a bare number is watts if the other comments say so, or if it could not be anything else */
   var stages = list.filter(function (o) { return o.kind === 'stage' && o.value !== null; });
   var known = {}; stages.forEach(function (o) { if (o.unit) known[o.unit] = (known[o.unit] || 0) + 1; });
@@ -1091,6 +1127,42 @@ function stagesFromColumn(t, x, unit) {
   var last = -1; out.forEach(function (o, k) { if (o.kind === 'stage') last = k; });
   out.forEach(function (o, k) { if (o.kind === 'end' && k < last) { o.kind = 'note'; o.use = false; } });
   return out;
+}
+/* stages from a treadmill's speed and grade columns: a new one whenever either changes */
+function beltStages(t, speed, grade, unit) {
+  var out = [], prev = null, graded = grade && grade.some(function (g) { return Math.abs(g) > 0.05; }), k;
+  if (!speed && !graded) return [];
+  t.forEach(function (q, j) {
+    var s = speed ? speed[j] : NaN, g = graded ? grade[j] : NaN; if (speed ? !isFinite(s) : !isFinite(g)) return;
+    var on = speed ? s > 0.3 : true;
+    if (prev && prev.on === on && (!on || ((!speed || Math.abs(s - prev.s) < 0.15) && (!graded || !isFinite(g) || Math.abs(g - prev.g) < 0.3)))) return;
+    prev = { on: on, s: s, g: g };
+    out.push({ t: q, k: j, text: '', kind: on ? 'stage' : out.length ? 'end' : 'rest', value: !on ? null : Math.round((speed ? s : g) * 10) / 10, unit: !on ? '' : speed ? unit : '%', grade: on && speed && graded && isFinite(g) ? Math.round(g * 10) / 10 : null, check: '', use: on, where: 'load column' });
+  });
+  /* a bin that straddles a change holds a value in between: it belongs to the stage that follows */
+  var len = out.map(function (o, j) { return (j + 1 < out.length ? out[j + 1].k : t.length) - o.k; }), usual = median(len);
+  function mid(a, b, c) { return (b >= Math.min(a, c) - 1e-9 && b <= Math.max(a, c) + 1e-9); }
+  for (k = out.length - 2; k > 0; k--) if (usual >= 3 && len[k] === 1 && out[k].use && out[k + 1].use && out[k - 1].use && mid(out[k - 1].value, out[k].value, out[k + 1].value) && mid(out[k - 1].grade || 0, out[k].grade || 0, out[k + 1].grade || 0)) { out[k + 1].t = out[k].t; out[k + 1].k = out[k].k; out.splice(k, 1); }
+  if (out.filter(function (o) { return o.use; }).length > 40) return [];
+  /* slowing right down after the fastest stage is the cool-down */
+  var top = -1; out.forEach(function (o, j) { if (o.use && speed && (top < 0 || o.value >= out[top].value)) top = j; });
+  if (top >= 0) for (k = top + 1; k < out.length; k++) if (!out[k].use || out[k].value < 0.75 * out[top].value) { out[k].kind = 'end'; out[k].use = false; out[k].value = null; out[k].grade = null; out.length = k + 1; break; }
+  var last = -1; out.forEach(function (o, j) { if (o.use) last = j; });
+  out.forEach(function (o, j) { if (o.kind === 'end' && j < last) { o.kind = 'note'; o.use = false; } });
+  return last < 0 ? [] : out;
+}
+/* when comments give only the speed or only the grade, the other half comes from the file's own columns */
+function fillFromBelt(ev, t, speed, grade, unit) {
+  var list = ev.filter(function (o) { return o.use || o.kind === 'end'; }), graded = grade && grade.some(function (g) { return Math.abs(g) > 0.05; });
+  list.forEach(function (o, j) {
+    if (!o.use || o.value === null || o.unit === 'W' || o.where === 'load column') return;
+    var next = list[j + 1], s = [], g = []; t.forEach(function (q, k) { if (!began(o, q) || (next && began(next, q))) return; if (speed && isFinite(speed[k])) s.push(speed[k]); if (grade && isFinite(grade[k])) g.push(grade[k]); });
+    var ms = median(s), mg = median(g);
+    if (o.unit === '%' && o.grade === null && ms > 0.3) { o.grade = o.value; o.value = Math.round(ms * 10) / 10; o.unit = unit; return; }
+    if (o.unit === '%') return;
+    if (!o.unit && Math.abs(ms - o.value) < 0.35) o.unit = unit;
+    if ((o.grade === null || o.grade === undefined) && graded && isFinite(mg)) o.grade = Math.round(mg * 10) / 10;
+  });
 }
 function stageChecks(list) {
   var s = list.filter(function (o) { return o.use && o.value !== null && isFinite(o.value); }), msgs = [], inc = [];
@@ -1251,9 +1323,16 @@ function build(an) {
   if (has('vo2') && has('vco2')) compare('rer', function (k) { return v.vco2[k] / v.vo2[k]; }, 'VCO₂ ÷ VO₂');
   var ev = an.events;
   if (!an.wb.link && !ev.some(function (o) { return o.use && o.value !== null; })) {
-    var alt = has('power') ? stagesFromColumn(an.t, v.power, 'W') : has('speed') ? stagesFromColumn(an.t, v.speed, (src.speed.note === 'mph' || /mph/.test(h.cols[map.speed].units.join(' '))) ? 'mph' : 'km/h') : [];
-    if (alt.length) { ev = alt; }
+    var alt = has('power') && v.power.some(function (x) { return x > 0; }) ? stagesFromColumn(an.t, v.power, 'W') : [];
+    if (!alt.length) alt = beltStages(an.t, has('speed') ? v.speed : null, has('grade') ? v.grade : null, beltUnit());
+    if (alt.length) {
+      /* the loads come from the columns; notes and an end-of-test comment are kept */
+      var others = ev.filter(function (o) { return !o.use; }), stop = others.filter(function (o) { return o.kind === 'end'; })[0];
+      ev = alt.filter(function (o) { return !stop || (o.kind !== 'end' && o.t < stop.t); }).concat(others).sort(function (p, q) { return p.t - q.t; });
+    }
   }
+  function beltUnit() { var u = map.speed === undefined ? '' : h.cols[map.speed].units.join(' '); return /mph|mi\/h/.test(u) ? 'mph' : /m\/min/.test(u) ? 'm/min' : /m\/s/.test(u) ? 'm/s' : /k/.test(u) ? 'km/h' : ''; }
+  if (has('power') && !v.power.some(function (x) { return x > 0; })) v.power = null;
   /* when the first reading is stamped about one interval in, stamps mark the end of each interval, so a reading
      stamped at the same moment as a comment was recorded before it and belongs to the stage before */
   var link = an.wb.link, bins = link ? link.bins : binsOf(an.t, an.interval), endStamped = link ? link.ends : !!bins || (isFinite(an.interval) && an.t[0] >= 0.75 * an.interval / 60 && an.t[0] <= 1.5 * an.interval / 60);
@@ -1263,6 +1342,7 @@ function build(an) {
   var snapped = link ? false : onTheMinute(ev);
   if (link) link.cols.forEach(function (c) { if (c.calc && src[c.f]) src[c.f] = { how: 'calc', label: c.calc, approx: !!c.approx }; });
   ev.forEach(function (o) { o.after = endStamped && !!(o.own || o.shifted); });
+  if (!link && (has('speed') || has('grade'))) fillFromBelt(ev, bins ? bins.t : an.t, has('speed') ? v.speed : null, has('grade') ? v.grade : null, beltUnit());
   /* the file's other number columns (breathing rate, tidal volume and so on), for the data table */
   var used = {}, extra = []; Object.keys(map).forEach(function (m) { used[map[m]] = 1; });
   h.cols.forEach(function (k) {
@@ -1667,6 +1747,7 @@ function refresh() {
   S.ax = axisInUse();
   /* on a VO2 axis recovery would lie on top of the exercise points, so it is only ever shown against time */
   var rest = S.rest && S.ax === 'time'; if (rest) S.vis = S.every;
+  S.style = loadStyle(); DROP = (S.style.units.length - 1) * 11; M.t = 38 + DROP;
   setupAxis(rest, w);
   TH.forEach(function (k) { if (isNum(S.joint[k])) S.joint[k] = clampT(S.joint[k]); G.forEach(function (g) { if (isNum(S.own[k][g])) S.own[k][g] = clampT(S.own[k][g]); }); });
   renderTop(); renderNotes(); drawAll(); renderResults(); if (S.page === 'table') renderTable();
@@ -1712,12 +1793,12 @@ function renderTop() {
   line.textContent = ''; line.appendChild(h('b', {}, S.name));
   var gap = S.base.interval;
   bits.push(plural(S.vis.length, 'point') + (S.avg ? ' (' + S.avg + '-s averages)' : isFinite(gap) ? ', about every ' + (gap < 10 ? gap.toFixed(1).replace(/\.0$/, '') : Math.round(gap)) + ' s' : ''));
-  if (st.length) bits.push(plural(st.length, 'stage') + ', ' + CPET.stageLabel(st[0]) + ' to ' + CPET.stageLabel(st[st.length - 1]));
+  if (st.length) bits.push(plural(st.length, 'stage') + ', ' + S.style.range);
   if (S.skipped) bits.push(SKIP_START === 1 ? 'first minute left out' : 'first ' + SKIP_START + ' min left out');
   line.appendChild(document.createTextNode('  ·  ' + bits.join('  ·  ')));
   line.title = line.textContent;
 }
-var CAPTION = 'Along the top: each stage’s load, placed at the VO₂ averaged over that stage’s last minute.';
+function caption() { return 'Along the top: each stage’s ' + S.style.what + ', placed at the VO₂ averaged over that stage’s last minute.'; }
 function renderNotes() {
   var box = $('notes'), ds = S.ds; box.textContent = '';
   var calc = G.filter(function (g) { return ds.src[g] && ds.src[g].how === 'calc'; });
@@ -1732,7 +1813,7 @@ function renderNotes() {
   $('lblAvg').hidden = $('lblAvg2').hidden = !(S.base.interval < 12); $('lblRest').hidden = !S.win.trimmed || S.ax !== 'time'; $('lblRest2').hidden = !S.win.trimmed;
   $('optRest').checked = $('optRest2').checked = S.rest; $('optAvg').value = $('optAvg2').value = String(S.avg);
   Array.prototype.forEach.call($('optAxis').options, function (o) { o.disabled = !canShow(o.value); }); $('optAxis').value = S.ax;
-  $('cap').hidden = S.ax === 'time' || !S.loads.length; $('cap').textContent = CAPTION;
+  $('cap').hidden = S.ax === 'time' || !S.loads.length; $('cap').textContent = caption();
 }
 function stageNotes(box) {
   var st = stages();
@@ -1750,7 +1831,22 @@ function ticks(a, b, n) {
   out.step = step; return out;
 }
 function decimals(step) { return step >= 1 ? 0 : step >= 0.1 ? 1 : step >= 0.01 ? 2 : 3; }
-var M = { l: 42, r: 12, t: 38, b: 31 };
+var M = { l: 42, r: 12, t: 38, b: 31 }, DROP = 0;
+/* How stage loads are written along the top. The unit goes once at the left, so the labels are only the numbers that change.
+   When speed and grade both change they go on two lines, one above the other, so every stage still fits. */
+function loadStyle() {
+  var st = stages().filter(function (e) { return e.value !== null; }), u = {}, sp = {}, gr = {};
+  st.forEach(function (e) { u[e.unit] = 1; sp[e.value] = 1; gr[isNum(e.grade) ? e.grade : 'none'] = 1; });
+  function n(x) { return String(Math.round(x * 100) / 100); }
+  function name(e, f) { return e.value === null ? [CPET.stageLabel(e)] : f(e); }
+  var a = st[0], z = st[st.length - 1], one = Object.keys(u).length === 1, graded = st.some(function (e) { return isNum(e.grade) && e.grade !== 0; }), same = Object.keys(gr).length === 1, steady = Object.keys(sp).length === 1, un = a && a.unit ? (a.unit === '%' ? '%' : ' ' + a.unit) : '';
+  if (!st.length) return { units: [''], of: function (e) { return [CPET.stageLabel(e)]; }, what: 'load', range: '' };
+  if (!one) return { units: [''], of: function (e) { return [CPET.stageLabel(e)]; }, what: 'load', range: CPET.stageLabel(a) + ' to ' + CPET.stageLabel(z) };
+  if (!graded) return { units: [a.unit], of: function (e) { return name(e, function () { return [n(e.value)]; }); }, what: 'load', range: n(a.value) + un + ' to ' + n(z.value) + un };
+  if (same) return { units: [a.unit], of: function (e) { return name(e, function () { return [n(e.value)]; }); }, what: 'speed (grade ' + n(a.grade) + '% throughout)', range: n(a.value) + ' to ' + n(z.value) + un + ' at ' + n(a.grade) + '%' };
+  if (steady) return { units: ['%'], of: function (e) { return name(e, function () { return [isNum(e.grade) ? n(e.grade) : '']; }); }, what: 'grade (' + n(a.value) + un + ' throughout)', range: n(a.grade || 0) + '% to ' + n(z.grade || 0) + '% at ' + n(a.value) + un };
+  return { units: [a.unit, '%'], of: function (e) { return name(e, function () { return [n(e.value), isNum(e.grade) ? n(e.grade) : '']; }); }, what: 'speed and grade', range: n(a.value) + un + ' ' + n(a.grade || 0) + '% to ' + n(z.value) + un + ' ' + n(z.grade || 0) + '%' };
+}
 function scaleFor(g, W, H) {
   var ys = S.pts.map(function (i) { return S.ds.v[g] ? S.ds.v[g][i] : NaN; }).filter(isFinite);
   if (ys.length < 2) return null;
@@ -1765,34 +1861,33 @@ function drawStatic(svg, g, W, H) {
   var sc = scaleFor(g, W, H); if (!sc) return null;
   var bottom = H - M.b, right = W - M.r, st = S.events.filter(function (e) { return e.use || e.kind === 'end'; }).sort(function (a, b) { return a.t - b.t; });
   /* stage bands */
-  var nums = st.filter(function (e) { return e.use && e.value !== null; }), units = {}; nums.forEach(function (e) { units[e.unit + (e.grade !== null && isFinite(e.grade) ? 'g' : '')] = 1; });
-  var one = Object.keys(units).length === 1 && !/g$/.test(Object.keys(units)[0]), shade = 0;
-  var bands = [];
-  function label(e) { return one && e.value !== null ? String(Math.round(e.value * 100) / 100) : CPET.stageLabel(e); }
+  var style = S.style, shade = 0, bands = [];
+  function wide(lab) { return Math.max.apply(null, lab.map(function (x) { return x.length; })); }
+  function write(x, lab, size) { lab.forEach(function (s, j) { if (s) v('text', { x: x, y: 11 + 11 * j, 'text-anchor': 'middle', 'font-size': size, fill: '#474d4a' }, svg, s); }); }
   if (S.ax === 'time') st.forEach(function (e, k) {
     if (!e.use) return;
     var a = Math.max(e.t, S.x0), b = Math.min(k + 1 < st.length ? st[k + 1].t : S.x1, S.x1); if (b <= a) return;
-    bands.push({ xa: sc.X(a), xb: sc.X(b), lab: label(e) });
+    bands.push({ xa: sc.X(a), xb: sc.X(b), lab: style.of(e) });
   });
-  var small = bands.some(function (q) { return q.lab.length * 5.9 + 3 > q.xb - q.xa; }) ? 9 : 10.5;
+  var small = bands.some(function (q) { return wide(q.lab) * 5.9 + 3 > q.xb - q.xa; }) ? 9 : 10.5;
   var labelEnd = -1e9;
   bands.forEach(function (q) {
-    var xa = q.xa, xb = q.xb, mid = (xa + xb) / 2, w = q.lab.length * small * 0.57;
+    var xa = q.xa, xb = q.xb, mid = (xa + xb) / 2, w = wide(q.lab) * small * 0.57;
     if (shade++ % 2 === 0) v('rect', { x: xa, y: 1, width: Math.max(0, xb - xa), height: bottom - 1, fill: '#141716', 'fill-opacity': 0.042 }, svg);
-    if (w <= xb - xa + 4 && mid - w / 2 >= labelEnd + 4 && mid + w / 2 <= W) { v('text', { x: mid, y: 11, 'text-anchor': 'middle', 'font-size': small, fill: '#474d4a' }, svg, q.lab); labelEnd = mid + w / 2; }
+    if (w <= xb - xa + 4 && mid - w / 2 >= labelEnd + 4 && mid + w / 2 <= W) { write(mid, q.lab, small); labelEnd = mid + w / 2; }
   });
   /* against VO2: a tick for each stage's load. Stages overlap in VO2, so bands would put points in the wrong stage. */
   if (S.ax !== 'time') {
-    var tops = S.loads.map(function (o) { return { x: sc.X(o.x), lab: label(o.e) }; }).sort(function (a, b) { return a.x - b.x; });
-    var fits = function (size) { var end = -1e9, n = 0; tops.forEach(function (q) { var w = q.lab.length * size * 0.57, c = clamp(q.x, w / 2 + 1, W - w / 2 - 1); q.c = c; q.show = c - w / 2 >= end + 3; if (q.show) { end = c + w / 2; n++; } }); return n; };
+    var tops = S.loads.map(function (o) { return { x: sc.X(o.x), lab: style.of(o.e) }; }).sort(function (a, b) { return a.x - b.x; });
+    var fits = function (size) { var end = -1e9, n = 0; tops.forEach(function (q) { var w = wide(q.lab) * size * 0.57, c = clamp(q.x, w / 2 + 1, W - w / 2 - 1); q.c = c; q.show = c - w / 2 >= end + 3; if (q.show) { end = c + w / 2; n++; } }); return n; };
     var size = fits(10.5) === tops.length ? 10.5 : 9; fits(size);
     tops.forEach(function (q) {
-      v('line', { x1: q.x, x2: q.x, y1: 15, y2: bottom, stroke: '#141716', 'stroke-opacity': 0.09, 'stroke-width': 1 }, svg);
-      v('line', { x1: q.x, x2: q.x, y1: 14, y2: 19, stroke: '#8d9590', 'stroke-width': 1 }, svg);
-      if (q.show) v('text', { x: q.c, y: 11, 'text-anchor': 'middle', 'font-size': size, fill: '#474d4a' }, svg, q.lab);
+      v('line', { x1: q.x, x2: q.x, y1: 15 + DROP, y2: bottom, stroke: '#141716', 'stroke-opacity': 0.09, 'stroke-width': 1 }, svg);
+      v('line', { x1: q.x, x2: q.x, y1: 14 + DROP, y2: 19 + DROP, stroke: '#8d9590', 'stroke-width': 1 }, svg);
+      if (q.show) write(q.c, q.lab, size);
     });
   }
-  if (nums.length && one && nums[0].unit) v('text', { x: M.l - 5, y: 11, 'text-anchor': 'end', 'font-size': 10, fill: '#6c736f' }, svg, nums[0].unit);
+  style.units.forEach(function (u, j) { if (u) v('text', { x: M.l - 5, y: 11 + 11 * j, 'text-anchor': 'end', 'font-size': 10, fill: '#6c736f' }, svg, u); });
   /* grid and axes */
   var yt = ticks(sc.lo, sc.hi, Math.max(3, Math.round((bottom - M.t) / 38))), dec = decimals(yt.step || 1);
   yt.forEach(function (y) {
@@ -1819,12 +1914,12 @@ function drawStatic(svg, g, W, H) {
 var COARSE = (window.matchMedia && matchMedia('(pointer: coarse)').matches) || navigator.maxTouchPoints > 1, GRIP = COARSE ? 46 : 28;
 function makeBar(svg, k, sc) {
   var b = BARS[k], g = v('g', { 'class': 'bar', 'data-bar': k }, svg), H = sc.H, w = b.short.length * 7.6 + 12;
-  v('rect', { 'class': 'hit', x: -GRIP / 2, y: 8, width: GRIP, height: H - M.b - 6, fill: '#000', 'fill-opacity': 0 }, g);
-  var ln = v('line', { x1: 0, x2: 0, y1: 30, y2: H - M.b, stroke: b.color, 'stroke-width': 2.2 }, g);
+  v('rect', { 'class': 'hit', x: -GRIP / 2, y: 8 + DROP, width: GRIP, height: H - M.b - 6 - DROP, fill: '#000', 'fill-opacity': 0 }, g);
+  var ln = v('line', { x1: 0, x2: 0, y1: 30 + DROP, y2: H - M.b, stroke: b.color, 'stroke-width': 2.2 }, g);
   var dot = v('circle', { r: 5.2, fill: b.color, stroke: '#fff', 'stroke-width': 2 }, g);
   var tag = v('g', {}, g);
-  v('rect', { 'class': 'chip', x: 0, y: 16, width: w, height: 18, rx: 4, fill: b.color }, tag);
-  var tx = v('text', { x: w / 2, y: 29, 'text-anchor': 'middle', 'font-size': 11.5, 'font-weight': 650, fill: '#fff' }, tag, b.short);
+  v('rect', { 'class': 'chip', x: 0, y: 16 + DROP, width: w, height: 18, rx: 4, fill: b.color }, tag);
+  var tx = v('text', { x: w / 2, y: 29 + DROP, 'text-anchor': 'middle', 'font-size': 11.5, 'font-weight': 650, fill: '#fff' }, tag, b.short);
   return { g: g, ln: ln, dot: dot, tag: tag, tx: tx, w: w, k: k };
 }
 function barTime(k, g) { if (S.mode === 'together') return S.joint[k]; return isNum(S.own[k][g]) ? S.own[k][g] : S.joint[k]; }
@@ -1960,7 +2055,7 @@ function intoStage(t, st) {
 }
 function stageText(t) {
   var st = CPET.stageAt(S.events, t); if (st) return CPET.stageLabel(st);
-  var p = S.ds.v.power ? CPET.valueAt(S.ds, 'power', t, true) : NaN; return isFinite(p) ? Math.round(p) + ' W' : (S.events.some(function (e) { return e.kind === 'end' && e.t <= t; }) ? 'recovery' : stages().length ? 'rest' : '');
+  var p = S.ds.v.power ? CPET.valueAt(S.ds, 'power', t, true) : NaN; return p > 0 ? Math.round(p) + ' W' : (S.events.some(function (e) { return e.kind === 'end' && e.t <= t; }) ? 'recovery' : stages().length ? 'rest' : '');
 }
 
 /* ---- the results ---- */
@@ -2131,7 +2226,7 @@ function picture() {
   var root = v('svg', { xmlns: SVG, width: W, height: H, viewBox: '0 0 ' + W + ' ' + H, 'font-family': FONT });
   v('rect', { width: W, height: H, fill: '#ffffff' }, root);
   v('text', { x: pad, y: 34, 'font-size': 22, 'font-weight': 650, fill: '#141716' }, root, name || 'CPET thresholds');
-  v('text', { x: pad, y: 56, 'font-size': 14, fill: '#474d4a' }, root, S.name + (S.avg ? '  (' + S.avg + '-s averages)' : '') + (S.ax === 'time' || !S.loads.length ? '' : '   ·   ' + CAPTION));
+  v('text', { x: pad, y: 56, 'font-size': 14, fill: '#474d4a' }, root, S.name + (S.avg ? '  (' + S.avg + '-s averages)' : '') + (S.ax === 'time' || !S.loads.length ? '' : '   ·   ' + caption()));
   order.forEach(function (g, i) {
     var x = pad + (i % 3) * (cw + gap), y = top + Math.floor(i / 3) * (ch + gap), s = v('svg', { x: x, y: y + 22, width: cw, height: ch - 22 }, root);
     var sc = drawStatic(s, g, cw, ch - 22);
