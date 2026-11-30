@@ -938,6 +938,9 @@ function readHeader(sheet, r, lenient) {
     cols.push({ c: c, letter: colName(c), parts: parts.filter(function (p) { return !/^[-=_.~*\s]+$/.test(p); }), label: parts.filter(function (p) { return !/^[-=_.~*\s]+$/.test(p); }).join(' ').replace(/\/ (?=V)/, '/'), name: nu.name, units: nu.units, field: parts.length ? fieldOf(nu) : '', n: n, med: median(sample) });
   }
   var map = {};
+  /* columns past an empty column that are filled for only part of the test belong to another table beside this one */
+  var tc = cols.filter(function (k) { return k.field === 'time'; }).sort(function (a, b) { return b.n - a.n; })[0], gap = false, long = tc ? Math.max.apply(null, cols.filter(function (k) { return k.c > tc.c; }).map(function (k) { return k.n; }).concat(0)) : 0;
+  if (tc) cols.forEach(function (k) { if (k.c <= tc.c) return; if (!k.label && !k.n) { gap = true; return; } if (gap && k.field !== 'note' && k.n >= 2 && k.n < 0.6 * long) { k.label = ''; k.field = ''; } });
   cols.forEach(function (k) {
     if (!k.field || k.field === 'note') return;
     if (k.field !== 'time' && !k.n) return;
@@ -1045,34 +1048,58 @@ function stageLabel(e) {
   return v + (e.unit ? (e.unit === '%' ? '%' : ' ' + e.unit) : '') + (e.grade !== null && e.grade !== undefined && isFinite(e.grade) ? ', ' + e.grade + '%' : '');
 }
 var HEADING = /^\W*(test\s+)?(events?|comments?|markers?|annotations?|notes?|stages?|protocol\s+events|event\s+(log|list|markers?))\W*$/i;
+/* a column heading or a unit standing alone, and notes about results, are not stages when they are written beside the data */
+function isHeading(txt) { var f = fieldOf(nameUnit([txt])); return isUnit(txt) || (f && f !== 'note') || /^(intensity|load|stage|work ?load|work ?rate|averages?|means?|summary)\W*(\(?\s*(w|watts?|km\/h|mph|%|#)\s*\)?)?$/i.test(txt); }
+var OWN_NOTE = /threshold|\b(?:VT|MT|LT|VAT|RCP|AeT|AnT)\s*[12]?\b/;
 function findEvents(wb, an) {
   var rows = [], dataSet = {}, dataMax = an.t.length ? an.t[an.t.length - 1] : 1e9, h = an.header, sheetIdx = an.sheet;
   an.header.data.forEach(function (d) { dataSet[d.r] = 1; });
   var firstData = h.data.length ? h.data[0].r : 1e9, lastData = h.data.length ? h.data[h.data.length - 1].r : -1;
+  /* A small table made beside the data (stage averages, a summary) is not a set of comments. Its columns hold runs of
+     numbers, or its rows hold three or more cells side by side, one row under another. A lone comment column beside the
+     data, or sharing a row with a table further across, is left alone. */
+  var main = wb.sheets[sheetIdx].rows, tableCol = {}, group = {}, spans = [], wide = 0, r1, c1;
+  function filled(x) { return x !== undefined && x !== null && !(typeof x === 'string' && /^[-=_.~*\s]*$/.test(x)); }
+  function isLoose(c) { var k = h.cols[c]; return !k || (!k.label && !k.field); }
+  function at(r, c) { return c >= 0 && isLoose(c) && filled((main[r] || [])[c]); }
+  for (r1 = h.bottom + 1; r1 < main.length; r1++) {
+    var row1 = main[r1] || [], g = null; wide = Math.max(wide, row1.length); spans[r1] = [];
+    for (c1 = 0; c1 < row1.length; c1++) if (at(r1, c1)) { if (!g || c1 - g.to > 2) { g = { from: c1, to: c1, n: 0 }; spans[r1].push(g); } g.to = c1; g.n++; group[r1 + ',' + c1] = g; }
+  }
+  for (c1 = 0; c1 < wide; c1++) if (isLoose(c1)) {
+    var nr = [], tr = []; for (r1 = h.bottom + 1; r1 < main.length; r1++) { if (!at(r1, c1)) continue; if (isFinite(toNum(main[r1][c1]))) nr.push(r1); else tr.push(r1); }
+    var run = function (a) { var best = a.length ? 1 : 0, now = best; for (var q = 1; q < a.length; q++) { now = a[q] - a[q - 1] <= 1 ? now + 1 : 1; best = Math.max(best, now); } return best; };
+    var beside = function (a) { return a.filter(function (q) { return at(q, c1 - 1) || at(q, c1 + 1) || at(q, c1 - 2) || at(q, c1 + 2); }).length >= a.length / 2; };
+    tableCol[c1] = (nr.length >= 3 && (run(nr) >= 3 || (beside(nr) && nr.length > tr.length && tr.length < 3))) || (tr.length >= 3 && run(tr) >= 3 && beside(tr));
+  }
+  function block(r, q) { if (q.n < 3) return false; return [r - 1, r + 1].some(function (z) { var m = 0; for (var c = q.from - 1; c <= q.to + 1; c++) if (at(z, c)) m++; return m >= 2; }); }
+  function inTable(r, c) { if (!isLoose(c)) return false; var q = group[r + ',' + c]; return !!tableCol[c] || !!(q && block(r, q)); }
+  function aboveTable(r, c) { return [r + 1, r + 2].some(function (z) { return (spans[z] || []).some(function (q) { return c >= q.from - 1 && c <= q.to + 1 && block(z, q); }); }); }
+  var list1 = 0;
   wb.sheets.forEach(function (sh, si) {
-    var section = false, got = 0;
+    var section = false, got = 0, timed = false;
     for (var r = 0; r < sh.rows.length; r++) {
       if (si === sheetIdx && (dataSet[r] || (r >= h.row && r <= h.bottom))) { section = false; continue; }
       var cells = [], row = sh.rows[r] || [];
-      for (var c = 0; c < row.length; c++) { var v = row[c]; if (v === undefined || v === null || (typeof v === 'string' && /^[-=_.~*\s]*$/.test(v))) continue; cells.push({ c: c, v: v, rt: rawTime(v, sh.fmt[r + ',' + c]) }); }
+      for (var c = 0; c < row.length; c++) { var v = row[c]; if (!filled(v) || (si === sheetIdx && r > h.bottom && inTable(r, c))) continue; cells.push({ c: c, v: v, rt: rawTime(v, sh.fmt[r + ',' + c]) }); }
       if (!cells.length) { if (section && got) section = false; continue; }
       var a = cells[0], lone = typeof a.v === 'string' ? a.v.trim() : '';
-      if (typeof a.v === 'string' && HEADING.test(a.v) && cells.slice(1).every(function (x) { return typeof x.v === 'string' && !x.rt && !parseIntensity(x.v) && x.v.length < 24; })) { section = true; got = 0; continue; }
-      if (cells.length >= 2 && cells.every(function (x) { return typeof x.v === 'string' && /^(time|t|events?|comments?|markers?|notes?|text|label|description|stage|load|power|min|mm:ss|#|no\.?)\W*$/i.test(x.v.trim()); })) { section = true; got = 0; continue; }
+      if (typeof a.v === 'string' && HEADING.test(a.v) && cells.length <= 2 && cells.slice(1).every(function (x) { return typeof x.v === 'string' && !x.rt && !parseIntensity(x.v) && x.v.length < 24 && (/time/i.test(x.v) || !isHeading(x.v.trim())); })) { section = true; got = 0; list1++; timed = cells.some(function (x) { return /time/i.test(x.v); }); continue; }
+      if (cells.length >= 2 && cells.every(function (x) { return typeof x.v === 'string' && /^(time|t|events?|comments?|markers?|notes?|text|label|description|stage|load|power|min|mm:ss|#|no\.?)\W*$/i.test(x.v.trim()); })) { section = true; got = 0; list1++; timed = cells.some(function (x) { return /^(time|t|min|mm:ss)/i.test(x.v.trim()); }); continue; }
       var inside = si === sheetIdx && r > firstData && r < lastData;
       var ev = null, rest, m;
       if (a.rt && cells.length >= 2) { rest = cells.slice(1).map(function (x) { return String(x.v).trim(); }).join(' '); ev = { rt: a.rt, text: rest, strict: !(typeof a.v === 'string' && /:/.test(a.v)) }; }
-      else if (cells.length >= 2 && section && !a.rt && cells[1].rt) ev = { rt: cells[1].rt, text: [a.v].concat(cells.slice(2).map(function (x) { return x.v; })).join(' ').trim() };
-      else if (cells.length >= 3 && section && cells[2].rt && a.rt === null) ev = { rt: cells[2].rt, text: [a.v, cells[1].v].join(' ').trim() };
+      else if (cells.length >= 2 && section && !a.rt && cells[1].rt && (timed || cells[1].rt.k !== 'num' || (parseIntensity(String(a.v)) || {}).unit)) ev = { rt: cells[1].rt, text: [a.v].concat(cells.slice(2).map(function (x) { return x.v; })).join(' ').trim() };
+      else if (cells.length >= 3 && section && cells[2].rt && a.rt === null && (timed || cells[2].rt.k !== 'num')) ev = { rt: cells[2].rt, text: [a.v, cells[1].v].join(' ').trim() };
       else if (typeof a.v === 'string' && (m = /^\s*(?:at\s+)?(\d{1,3}:\d{2}(?::\d{2})?(?:[.,]\d+)?)\s*(?:min\b)?\s*[-–—:,;|=>)]*\s*(\S.*)$/i.exec(a.v))) ev = { rt: rawTime(m[1]), text: [m[2]].concat(cells.slice(1).map(function (x) { return x.v; })).join(' ').trim() };
       if (!ev || !ev.text || !/[A-Za-z0-9]/.test(ev.text)) continue;
       var cl = classify(ev.text), known = cl.kind !== 'note';
       var numericOnly = /^[\s\d.,]+$/.test(ev.text);
       if (!section) {
         if (inside ? (numericOnly || ev.text.length > 120) : !(known && !numericOnly && (cl.unit || cl.kind !== 'stage') && !ev.strict) && !(cl.unit === 'W' && known && ev.strict)) continue;
-      } else if (cells.length > 6) continue;
+      } else if (cells.length > 6 || (numericOnly && cells.length > 3)) continue;
       got++;
-      rows.push({ raw: ev.rt, e: cl, where: sh.name + ' row ' + (r + 1) });
+      rows.push({ raw: ev.rt, e: cl, list: section ? list1 : 0, where: sh.name + ' row ' + (r + 1) });
     }
   });
   /* comments written beside the data, in a comments column or in an unlabelled column */
@@ -1083,17 +1110,19 @@ function findEvents(wb, an) {
       var v = (sh0.rows[d.r] || [])[c]; if (v === undefined || v === null) { return; }
       var labelled = h.notes.indexOf(c) >= 0, txt = String(v).trim();
       if (!txt || (!labelled && isFinite(toNum(txt))) || (!labelled && rawTime(v))) return;
+      if (!labelled && (inTable(d.r, c) || isHeading(txt) || (aboveTable(d.r, c) && !(parseIntensity(txt) || {}).unit))) return;
       if (txt === prev) return; prev = txt;
       var m = /^\s*(\d{1,3}:\d{2}(?::\d{2})?)\s*[-–:,;]*\s*(\S.*)$/.exec(txt);
-      rows.push({ t: m ? NaN : an.t[k], raw: m ? rawTime(m[1]) : null, k: k, e: classify(m ? m[2] : txt), where: 'column ' + colName(c) });
+      rows.push({ t: m ? NaN : an.t[k], raw: m ? rawTime(m[1]) : null, k: k, e: !labelled && OWN_NOTE.test(txt) ? { text: txt, kind: 'note', value: null, unit: '', grade: null, check: '' } : classify(m ? m[2] : txt), where: 'column ' + colName(c) });
     });
   });
-  var nums = rows.filter(function (x) { return x.raw && x.raw.k === 'num'; }).map(function (x) { return x.raw.x; }), maxN = nums.length ? Math.max.apply(null, nums) : 0, mult = 1;
-  if (nums.length) { if (maxN > dataMax + 3 && maxN <= dataMax * 60 + 180) mult = 1 / 60; else if (maxN <= 0.15 && dataMax > 0.3) mult = 1440; }
+  var mults = {};
+  rows.forEach(function (x) { if (x.raw && x.raw.k === 'num') { var q = x.list || 0; mults[q] = Math.max(mults[q] || 0, x.raw.x); } });
+  Object.keys(mults).forEach(function (q) { var maxN = mults[q]; mults[q] = maxN > dataMax + 3 && maxN <= dataMax * 60 + 180 ? 1 / 60 : maxN <= 0.15 && dataMax > 0.3 ? 1440 : 1; });
   var list = rows.map(function (x) {
     var t = x.t;
     if (x.raw) {
-      if (x.raw.k === 'num') t = x.raw.x * mult;
+      if (x.raw.k === 'num') t = x.raw.x * mults[x.list || 0];
       else { t = x.raw.sec / 60; if (an.rule.offset && t > dataMax + 1) t -= an.rule.offset; if (t > dataMax + 5 && t / 60 <= dataMax + 1) t /= 60; }
     }
     var o = x.e; o.t = t; o.where = x.where; o.own = !!x.raw; o.k = x.k; return o;
