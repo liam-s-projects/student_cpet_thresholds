@@ -1116,7 +1116,7 @@ function fmtTime(min) {
 
 /* ---- background details that help with the calculations (never names or birth dates) ---- */
 function findMeta(wb) {
-  var meta = { weight: NaN, factor: NaN, baro: NaN, fio2: NaN, fico2: NaN };
+  var meta = { weight: NaN, factor: NaN, baro: NaN, temp: NaN, fio2: NaN, fico2: NaN };
   wb.sheets.forEach(function (sh) {
     sh.rows.slice(0, 120).forEach(function (row) {
       for (var c = 0; row && c < row.length; c++) {
@@ -1126,6 +1126,7 @@ function findMeta(wb) {
         function numBefore(re) { for (var q = 0; q + 1 < next.length; q++) if (isFinite(toNum(next[q])) && typeof next[q + 1] === 'string' && re.test(plain(next[q + 1]))) return toNum(next[q]); return NaN; }
         if (/^(body ?)?(weight|mass)( ?\(?kg\)?)?$/.test(s) && !isFinite(meta.weight)) { meta.weight = numBefore(/^kg/); if (!isFinite(meta.weight) && /kg/.test(s)) meta.weight = toNum(next[0]); if (!isFinite(meta.weight)) { var lb = numBefore(/^lb/); if (isFinite(lb)) meta.weight = lb * 0.45359237; } }
         else if (/^stpd to btps/.test(s)) meta.factor = toNum(next[0]);
+        else if (/temp/.test(s) && /insp|room|amb|air/.test(s) && !isFinite(meta.temp)) meta.temp = toNum(next[0]);
         else if (/baro/.test(s) && /press/.test(s) && !isFinite(meta.baro)) meta.baro = toNum(next[0]);
         else if (/^(insp\.? ?o2|fio2)/.test(s) && !isFinite(meta.fio2)) meta.fio2 = toNum(next[0]);
         else if (/^(insp\.? ?co2|fico2)/.test(s) && !isFinite(meta.fico2)) meta.fico2 = toNum(next[0]);
@@ -1183,6 +1184,29 @@ function build(an) {
   }
   ['ve', 'vo2', 'vco2', 'rer', 'feo2', 'feco2', 'vevo2', 'vevco2', 'vo2kg', 'hr', 'power', 'speed', 'grade'].forEach(function (f) { v[f] = map[f] !== undefined ? column(f) : null; });
   function has(f) { return v[f] && v[f].some(isFinite); }
+  /* Gas conditions. By convention VE is in BTPS (as it was breathed) and VO2 and VCO2 are in STPD; VE/VO2 and VE/VCO2 are
+     made from those. Columns given any other way are converted, with the file's own factor where it has one. */
+  function cond(f) { var u = map[f] === undefined ? '' : ' ' + h.cols[map[f]].units.join(' ') + ' '; return / stpd /.test(u) ? 'STPD' : / btps /.test(u) ? 'BTPS' : / atps /.test(u) ? 'ATPS' : ''; }
+  function scale(f, by, was, now) { if (!has(f)) return; v[f] = v[f].map(function (x) { return x * by; }); src[f].conv = was + ' in the file, shown as ' + now + ' (× ' + by.toFixed(3) + ')'; src[f].note = (src[f].note ? src[f].note + '; ' : '') + src[f].conv; }
+  /* how many times larger the file's own ratio is than VE over the gas, when that is the same all the way through */
+  function against(r, gas) {
+    if (!has(r) || !has('ve') || !has(gas)) return NaN;
+    var q = []; for (var k = 0; k < n; k++) { var x = v[r][k] / (v.ve[k] / v[gas][k]); if (isFinite(x)) q.push(x); }
+    var m = median(q); return q.length > 3 && median(q.map(function (x) { return Math.abs(x / m - 1); })) < 0.01 ? m : NaN;
+  }
+  function like(x, y) { return isFinite(x) && isFinite(y) && Math.abs(x / y - 1) < 0.02; }
+  var gm = an.meta, fileK = gm.factor > 1 && gm.factor < 1.6 ? gm.factor : NaN, baroK = gm.baro > 450 && gm.baro < 800 ? 863 / (gm.baro - 47) : NaN;
+  var a1 = against('vevo2', 'vo2'), a2 = against('vevco2', 'vco2'), seen = isFinite(a1) && isFinite(a2) ? (Math.abs(a1 / a2 - 1) < 0.01 ? (a1 + a2) / 2 : NaN) : isFinite(a1) ? a1 : a2;
+  var K = fileK || (seen > 1.04 && seen < 1.5 ? seen : NaN) || baroK || 1.21, veWas = cond('ve'), btSt = ['vevo2', 'vevco2'].some(function (f) { return map[f] !== undefined && /bt\/st|btps\/stpd/.test(h.cols[map[f]].units.join(' ')); });
+  var water = 4.5858 * Math.exp(17.27 * gm.temp / (gm.temp + 237.3)), atps = gm.temp > 5 && gm.temp < 45 && isFinite(baroK) ? 310.15 / (273.15 + gm.temp) * (gm.baro - water) / (gm.baro - 47) : NaN;
+  if (!an.wb.link) {
+    /* a VE column headed STPD, or one with no condition that is short of the file's own ratios by just the STPD-to-BTPS factor */
+    if (veWas === 'STPD' ? !(btSt && like(seen, 1)) : veWas === '' && seen > 1.04 && seen < 1.5 && (isFinite(fileK) ? like(seen, fileK) : isFinite(a1) && isFinite(a2))) scale('ve', K, 'STPD', 'BTPS');
+    else if (veWas === 'ATPS' && isFinite(atps)) scale('ve', atps, 'ATPS', 'BTPS');
+    ['vo2', 'vco2', 'vo2kg'].forEach(function (f) { var c = cond(f); if (c === 'BTPS') scale(f, 1 / K, 'BTPS', 'STPD'); else if (c === 'ATPS' && isFinite(atps)) scale(f, atps / K, 'ATPS', 'STPD'); });
+    /* ratios made from VE in STPD */
+    if (isFinite(fileK) || isFinite(baroK) || (src.ve && src.ve.conv)) { if (like(against('vevo2', 'vo2'), 1 / K)) scale('vevo2', K, 'STPD/STPD', 'BTPS/STPD'); if (like(against('vevco2', 'vco2'), 1 / K)) scale('vevco2', K, 'STPD/STPD', 'BTPS/STPD'); }
+  }
   function calc(f, from, fn, label, approx) {
     var x = []; for (var k = 0; k < n; k++) { var a = fn(k); x.push(isFinite(a) && a >= RANGE[f][0] && a <= RANGE[f][1] ? a : NaN); }
     if (!x.some(isFinite)) return;
@@ -1200,10 +1224,9 @@ function build(an) {
   if (!has('vevo2') && has('ve') && has('vo2')) calc('vevo2', 've', function (k) { return v.ve[k] / v.vo2[k]; }, 'VE ÷ VO₂');
   if (!has('vevco2') && has('ve') && has('vco2')) calc('vevco2', 've', function (k) { return v.ve[k] / v.vco2[k]; }, 'VE ÷ VCO₂');
   if ((!has('feo2') || !has('feco2')) && has('ve') && has('vo2') && has('vco2')) {
-    var veStpd = map.ve !== undefined && h.cols[map.ve].units.indexOf('stpd') >= 0;
-    var fac = veStpd ? 1 : isFinite(an.meta.factor) && an.meta.factor > 1 && an.meta.factor < 1.6 ? an.meta.factor : isFinite(an.meta.baro) && an.meta.baro > 450 && an.meta.baro < 800 ? 1.1357 * 760 / (an.meta.baro - 47) : 1.21;
+    var fac = K;   /* VE is in BTPS by now; this takes it back to STPD for the gas equations */
     var fi = (isFinite(an.meta.fio2) && an.meta.fio2 > 10 && an.meta.fio2 < 30 ? an.meta.fio2 : 20.93) / 100, fc = (isFinite(an.meta.fico2) && an.meta.fico2 >= 0 && an.meta.fico2 < 1 ? an.meta.fico2 : 0.04) / 100, hald = fi / (1 - fi - fc);
-    var exact = veStpd || isFinite(an.meta.factor) || isFinite(an.meta.baro);
+    var exact = veWas === 'STPD' || isFinite(fileK) || isFinite(baroK);
     /* Haldane: VO2 = VI*FIO2 - VE*FEO2 and VCO2 = VE*FECO2 - VI*FICO2, with VI = VE*(1-FEO2-FECO2)/(1-FIO2-FICO2) */
     function solve(k) {
       var ve = v.ve[k] / fac, a = v.vo2[k] / ve, b = v.vco2[k] / ve, r = 1 / (1 - fi - fc);
@@ -1824,11 +1847,11 @@ function ownMarks(svg, g, sc, layer) {
 function buildCards() {
   var grid = $('grid');
   G.forEach(function (g) {
-    var svg = v('svg', { role: 'group', 'aria-label': GRAPH[g].title + ' against time' }), vals = h('div', { class: 'vals' }), hint = h('div', { class: 'hint', hidden: true }), none = h('div', { class: 'none', hidden: true }), tip = h('div', { class: 'tip', hidden: true }), plot = h('div', { class: 'plot' });
+    var svg = v('svg', { role: 'group', 'aria-label': GRAPH[g].title + ' against time' }), vals = h('div', { class: 'vals' }), unit = h('span', { class: 'unit' }, GRAPH[g].unit), hint = h('div', { class: 'hint', hidden: true }), none = h('div', { class: 'none', hidden: true }), tip = h('div', { class: 'tip', hidden: true }), plot = h('div', { class: 'plot' });
     plot.appendChild(svg); plot.appendChild(none); plot.appendChild(tip);
     TH.forEach(function (k, i) { hint.appendChild(h('div', {}, h('span', { class: 'key ' + k }), h('span', {}, h('b', {}, BARS[k].short + ': '), GRAPH[g].hint[i]))); });
-    grid.appendChild(h('article', { class: 'card', 'aria-label': GRAPH[g].title }, h('header', {}, h('h3', {}, GRAPH[g].title), h('span', { class: 'unit' }, GRAPH[g].unit), vals), hint, plot));
-    cards[g] = { svg: svg, vals: vals, hint: hint, none: none, tip: tip, plot: plot, sc: null, bars: {} };
+    grid.appendChild(h('article', { class: 'card', 'aria-label': GRAPH[g].title }, h('header', {}, h('h3', {}, GRAPH[g].title), unit, vals), hint, plot));
+    cards[g] = { svg: svg, unit: unit, vals: vals, hint: hint, none: none, tip: tip, plot: plot, sc: null, bars: {} };
     svg.addEventListener('pointermove', function (e) { if (!S.drag) hover(g, e); });
     svg.addEventListener('pointerleave', function () { if (!S.drag) hover(null); });
   });
@@ -1840,6 +1863,7 @@ function draw(g) {
   var c = cards[g], W = c.plot.clientWidth, H = c.plot.clientHeight; if (!W || !H) return;
   var focus = document.activeElement && c.svg.contains(document.activeElement) ? document.activeElement.getAttribute('data-bar') : null;
   c.sc = drawStatic(c.svg, g, W, H); c.bars = {};
+  c.unit.textContent = unitOf(g); c.unit.title = S.ds.src[g] && S.ds.src[g].conv || '';
   c.svg.setAttribute('aria-label', GRAPH[g].title + ' against ' + AX[S.ax].name);
   c.none.hidden = !!c.sc; c.none.textContent = '';
   if (!c.sc) { add(c.none, ['Your file has no ' + GRAPH[g].title + ' data, and it cannot be calculated from the columns that are there.', h('button', { class: 'btn', type: 'button', on: { click: function () { openColumns(false); } } }, 'Choose a column')]); c.vals.textContent = ''; return; }
@@ -1927,6 +1951,8 @@ function hover(g, e) {
 }
 /* what a reading's time is called: its bin (4:01–4:30) if it is an average over one, otherwise its time */
 function range(a, b) { return CPET.fmtTime(a + 1 / 60) + '–' + CPET.fmtTime(b); }
+/* VE says BTPS when it was converted, because its numbers then differ from the file's */
+function unitOf(f) { var u = f === 've' ? 'L/min' : GRAPH[f] ? GRAPH[f].unit : ''; return u + (f === 've' && S.ds && S.ds.src.ve && S.ds.src.ve.conv ? ' BTPS' : ''); }
 function span(i) { return S.ds.from ? range(S.ds.from[i], S.ds.t[i]) : CPET.fmtTime(S.ds.t[i]); }
 function intoStage(t, st) {
   var i = -1; if (S.ds.from) S.ds.t.forEach(function (x, k) { if (Math.abs(x - t) < 1e-6) i = k; });
@@ -1952,6 +1978,7 @@ function peakIndex() { var f = has('vo2') ? 'vo2' : has('vo2kg') ? 'vo2kg' : nul
 var COLS = [['vo2', 'VO₂', 'L/min', 2], ['vo2kg', 'VO₂', 'mL/kg/min', 1], ['pct', '% of highest', 'VO₂', 0], ['hr', 'Heart rate', 'bpm', 0], ['vevo2', 'VE/VO₂', '', 1], ['vevco2', 'VE/VCO₂', '', 1], ['feo2', 'FEO₂', '%', 2], ['feco2', 'FECO₂', '%', 2], ['rer', 'RER', '', 2], ['ve', 'VE', 'L/min', 1]];
 function resultTable() {
   var pk = peakIndex(), pf = has('vo2') ? 'vo2' : 'vo2kg', cols = COLS.filter(function (c) { return c[0] === 'pct' ? pk >= 0 : has(c[0]); });
+  cols = cols.map(function (c) { return c[0] === 've' ? ['ve', 'VE', unitOf('ve'), c[3]] : c; });
   function at(t) { return cols.map(function (c) { return c[0] === 'pct' ? fx(100 * CPET.valueAt(S.ds, pf, t, false) / S.ds.v[pf][pk], 0) : fx(CPET.valueAt(S.ds, c[0], t, false), c[3]); }); }
   function stage(t) { var st = CPET.stageAt(S.events, t); return { main: stageText(t) || '—', sub: st ? intoStage(t, st) + ' into the stage' : '' }; }
   var rows = TH.map(function (k) { var t = finalTime(k); return { key: k, name: BARS[k].short, long: BARS[k].name, t: t, stage: isNum(t) ? stage(t) : null, cells: isNum(t) ? at(t) : null }; });
@@ -2007,7 +2034,7 @@ function tableCols() {
   function any(f) { var a = S.ds.v[f]; return a && rows.some(function (i) { return isFinite(a[i]); }); }
   var out = TCOLS.filter(function (c) { return any(c[0]); }).map(function (c) {
     var src = S.ds.src[c[0]] || {}, col = src.how === 'column' ? S.an.header.cols[src.c] : null;
-    return { f: c[0], name: c[1], unit: c[0] === 'speed' && col ? (src.note === 'mph' ? 'mph' : col.units[0] || '') : c[2], d: c[3], calc: src.how === 'calc' };
+    return { f: c[0], name: c[1], unit: c[0] === 'speed' && col ? (src.note === 'mph' ? 'mph' : col.units[0] || '') : c[0] === 've' ? unitOf('ve') : c[2], d: c[3], calc: src.how === 'calc', conv: src.conv || '' };
   });
   (S.ds.extra || []).forEach(function (x) { if (!any(x.f)) return; var m = Math.abs(CPET.median(rows.map(function (i) { return S.ds.v[x.f][i]; }))); out.push({ f: x.f, name: x.name, unit: x.unit, d: m >= 100 ? 0 : m >= 10 ? 1 : 2, calc: false }); });
   return out;
@@ -2058,7 +2085,7 @@ function renderTable() {
       cur.appendChild(h('tr', { 'data-i': q.i, class: mk.length ? 'h' + mk[0] : null }, h('th', { scope: 'row', title: !S.avg && S.ds.from && Math.abs(S.ds.stamp[q.i] - t) > 0.5 / 60 ? 'Stamped ' + CPET.fmtTime(S.ds.stamp[q.i]) + ' in the file' : null }, span(q.i), mk.map(function (k) { return h('span', { class: 'mt ' + k, title: BARS[k].name }, BARS[k].short); })), h('td', { class: 'sub' }, q.st ? intoStage(t, q.st) : ''), cols.map(function (c) { return h('td', {}, fx(S.ds.v[c.f][q.i], c.d)); })));
     }
   });
-  var head = h('tr', {}, h('th', { scope: 'col' }, 'Time', h('br'), 'min:s'), h('th', { scope: 'col' }, 'Into stage', h('br'), 'min:s'), cols.map(function (c) { return h('th', { scope: 'col', title: c.calc ? 'Calculated from ' + S.ds.src[c.f].label : null }, c.name, h('br'), c.unit || ' ', c.calc ? [h('br'), h('span', { class: 'calc' }, 'calculated')] : null); }));
+  var head = h('tr', {}, h('th', { scope: 'col' }, 'Time', h('br'), 'min:s'), h('th', { scope: 'col' }, 'Into stage', h('br'), 'min:s'), cols.map(function (c) { return h('th', { scope: 'col', title: c.calc ? 'Calculated from ' + S.ds.src[c.f].label : c.conv || null }, c.name, h('br'), c.unit || ' ', c.calc || c.conv ? [h('br'), h('span', { class: 'calc' }, c.calc ? 'calculated' : 'converted')] : null); }));
   var box = $('tableWrap'); box.textContent = ''; box.appendChild(h('table', { class: 't cpet' }, h('thead', {}, head), bodies));
 }
 /* for Excel: one line per reading, with its stage beside it instead of in a heading */
@@ -2108,7 +2135,7 @@ function picture() {
   order.forEach(function (g, i) {
     var x = pad + (i % 3) * (cw + gap), y = top + Math.floor(i / 3) * (ch + gap), s = v('svg', { x: x, y: y + 22, width: cw, height: ch - 22 }, root);
     var sc = drawStatic(s, g, cw, ch - 22);
-    v('text', { x: x + 4, y: y + 14, 'font-size': 16, 'font-weight': 650, fill: '#141716' }, root, GRAPH[g].title + (GRAPH[g].unit ? '  (' + GRAPH[g].unit + ')' : ''));
+    v('text', { x: x + 4, y: y + 14, 'font-size': 16, 'font-weight': 650, fill: '#141716' }, root, GRAPH[g].title + (unitOf(g) ? '  (' + unitOf(g) + ')' : ''));
     if (!sc) return;
     var layer = v('g', {}, s); ownMarks(s, g, sc, layer);
     var rx = x + cw - 8; TH.slice().reverse().forEach(function (k) { var t = barTime(k, g); if (!isNum(t)) return; var o = makeBar(s, k, sc); placeBar(o, g, sc); var tx = fx(CPET.valueAt(S.ds, g, t, false), GRAPH[g].d); v('text', { x: rx, y: y + 14, 'text-anchor': 'end', 'font-size': 13.5, fill: '#141716' }, root, tx); rx -= tx.length * 7.6 + 8; v('rect', { x: rx - 7, y: y + 4, width: 10, height: 10, rx: 2, fill: BARS[k].color }, root); rx -= 18; });
