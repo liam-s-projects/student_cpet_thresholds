@@ -1680,12 +1680,12 @@ var GRAPH = {
 };
 var BREATH_BY_BREATH_AVERAGE = 30;   // seconds; applied when points are under 5 s apart
 var X_AXIS = 'vo2';                  // what the graphs open with: 'vo2' (L/min), 'vo2kg' (mL/kg/min) or 'time'
-var SKIP_START = 0;                  // minutes left out at the start of exercise (0 shows everything)
+var SKIP_START = 1;                  // minutes left off the graphs at the start of exercise (the data table still shows them)
 /* --------------------------------------------------------------------------- */
 
 var G = CPET.GRAPHS, TH = ['T1', 'T2'], SVG = 'http://www.w3.org/2000/svg', FONT = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
 var S = { wb: null, name: '', choice: {}, an: null, base: null, events: [], edited: false, win: null, winEdit: { start: null, end: null }, ds: null, vis: [], x0: 0, x1: 1,
-          page: 'graphs', main: [], every: [], ex: [], begin: 0, bytes: null, link: null, shareName: '', shareRest: false, axis: X_AXIS, ax: 'time', xs: [], pts: [], byX: [], fit: [], loads: [],
+          page: 'graphs', main: [], every: [], all: [], ex: [], begin: 0, bytes: null, link: null, shareName: '', shareRest: false, axis: X_AXIS, ax: 'time', xs: [], pts: [], byX: [], fit: [], loads: [],
           mode: 'together', snap: true, hints: false, rest: false, avg: 0, joint: { T1: null, T2: null }, own: { T1: {}, T2: {} }, weight: NaN, drag: null };
 var cards = {};
 /* S.axis is the x axis that was asked for; S.ax is the one this file can show. A bar is always a moment in
@@ -1776,14 +1776,14 @@ function refresh() {
   S.vis = pick(false);
   if (S.vis.length < 3) { S.vis = t.map(function (_, i) { return i; }); }
   w.trimmed = S.vis.length < t.length; S.ex = S.vis;
-  /* leave out the first minute, counted from the start of exercise, or from the start of the file if there are no
+  /* leave the first minute off the graphs (the data table keeps it), counted from the start of exercise, or from the start of the file if there are no
      stage comments; kept only if leaving it out would leave too little to draw */
   var s1 = stages()[0], begin = isNum(S.winEdit.start) || (s1 && Math.abs(s1.t - w.start) < 1e-6) ? w.start : Math.max(0, S.base.t[0] - S.base.interval / 60);
   function settled(i) { return t[i] < begin + (S.ds.endStamped ? 1e-4 : -1e-6) || t[i] > begin + SKIP_START + 1e-6; }
   var kept = S.vis.filter(settled);
   S.skipped = kept.length >= 3 && kept.length < S.vis.length; if (S.skipped) S.vis = kept;
   w.left = S.skipped ? begin + SKIP_START : w.start;
-  S.main = S.vis; S.every = S.skipped ? pick(true).filter(settled) : pick(true); S.begin = begin;
+  S.main = S.vis; S.all = pick(true); S.every = S.skipped ? S.all.filter(settled) : S.all; S.begin = begin;
   S.ax = axisInUse();
   /* on a VO2 axis recovery would lie on top of the exercise points, so it is only ever shown against time */
   var rest = S.rest && S.ax === 'time'; if (rest) S.vis = S.every;
@@ -1834,7 +1834,7 @@ function renderTop() {
   var gap = S.base.interval;
   bits.push(plural(S.vis.length, 'point') + (S.avg ? ' (' + S.avg + '-s averages)' : isFinite(gap) ? ', about every ' + (gap < 10 ? gap.toFixed(1).replace(/\.0$/, '') : Math.round(gap)) + ' s' : ''));
   if (st.length) bits.push(plural(st.length, 'stage') + ', ' + S.style.range);
-  if (S.skipped) bits.push(SKIP_START === 1 ? 'first minute left out' : 'first ' + SKIP_START + ' min left out');
+  if (S.skipped) bits.push((SKIP_START === 1 ? 'first minute' : 'first ' + SKIP_START + ' min') + ' not on the graphs');
   line.appendChild(document.createTextNode('  ·  ' + bits.join('  ·  ')));
   line.title = line.textContent;
 }
@@ -2163,7 +2163,7 @@ function setMode(m, quiet) {
 
 /* ---- the data table ---- */
 var TCOLS = [['vo2', 'VO₂', 'L/min', 2], ['vo2kg', 'VO₂', 'mL/kg/min', 1], ['vco2', 'VCO₂', 'L/min', 2], ['rer', 'RER', '', 2], ['ve', 'VE', 'L/min', 1], ['vevo2', 'VE/VO₂', '', 1], ['vevco2', 'VE/VCO₂', '', 1], ['feo2', 'FEO₂', '%', 2], ['feco2', 'FECO₂', '%', 2], ['hr', 'Heart rate', 'bpm', 0], ['power', 'Power', 'W', 0], ['speed', 'Speed', '', 1], ['grade', 'Grade', '%', 1]];
-function tableRows() { return S.rest ? S.every : S.main; }
+function tableRows() { return S.rest ? S.all : S.ex; }   /* the table keeps the first minute that the graphs leave out */
 function tableCols() {
   var rows = tableRows();
   function any(f) { var a = S.ds.v[f]; return a && rows.some(function (i) { return isFinite(a[i]); }); }
@@ -2197,7 +2197,7 @@ function tableModel() {
 }
 function leftOut(q) {
   if (!S.skipped || (q.to !== null && q.to <= S.begin) || q.e.t >= S.begin + SKIP_START - 1e-6) return '';
-  return q.e.t <= S.begin + 1e-6 ? (SKIP_START === 1 ? 'first minute' : 'first ' + SKIP_START + ' min') + ' left out' : 'readings before ' + CPET.fmtTime(S.begin + SKIP_START) + ' left out';
+  return q.e.t <= S.begin + 1e-6 ? (SKIP_START === 1 ? 'first minute' : 'first ' + SKIP_START + ' min') + ' not on the graphs' : 'readings before ' + CPET.fmtTime(S.begin + SKIP_START) + ' not on the graphs';
 }
 function plain(s) { return String(s).toLowerCase().replace(/\s+/g, ''); }
 function marksAt() { var m = {}, rows = tableRows(); TH.forEach(function (k) { var t = finalTime(k), b = -1; if (!isNum(t)) return; rows.forEach(function (i) { if (b < 0 || Math.abs(S.ds.t[i] - t) < Math.abs(S.ds.t[b] - t)) b = i; }); (m[b] = m[b] || []).push(k); }); return m; }
